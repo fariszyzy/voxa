@@ -55,26 +55,26 @@ function buildLocalAsar(targetAsar = DEFAULT_TARGET) {
       }
     }
 
-    const asarBin = path.join(
-      ROOT,
-      'node_modules',
-      '.bin',
-      process.platform === 'win32' ? 'asar.cmd' : 'asar'
-    );
-    const res = cp.spawnSync(asarBin, ['pack', stage, targetAsar], {
-      stdio: 'pipe',
-      encoding: 'utf8',
-      shell: process.platform === 'win32',
-    });
+    const asarScript = path.join(ROOT, 'node_modules', '@electron', 'asar', 'bin', 'asar.js');
+    const useNodeDirect = fs.existsSync(asarScript);
+    const runAsar = (args) =>
+      useNodeDirect
+        ? cp.spawnSync(process.execPath, [asarScript, ...args], {
+            stdio: 'pipe',
+            encoding: 'utf8',
+          })
+        : cp.spawnSync(
+            path.join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'asar.cmd' : 'asar'),
+            args,
+            { stdio: 'pipe', encoding: 'utf8', shell: process.platform === 'win32' }
+          );
+
+    const res = runAsar(['pack', stage, targetAsar]);
     if (res.status !== 0) {
       throw new Error(`asar pack failed: ${res.stderr || res.stdout || res.status}`);
     }
 
-    const listRes = cp.spawnSync(asarBin, ['list', targetAsar], {
-      stdio: 'pipe',
-      encoding: 'utf8',
-      shell: process.platform === 'win32',
-    });
+    const listRes = runAsar(['list', targetAsar]);
     return {
       targetAsar,
       entries: String(listRes.stdout || '')
