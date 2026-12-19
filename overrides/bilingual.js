@@ -8,6 +8,7 @@ const LANG_AR_EN = 'ar-en';
 const LANG_AR = 'ar';
 const WHISPER_MODEL_BILINGUAL = 'whisper-large-v3';
 const WHISPER_MODEL_DEFAULT = 'whisper-large-v3-turbo';
+const COHERENCE_JUDGE_MODEL = 'openai/gpt-oss-20b';
 const LATIN_LETTER = /(?=\p{L})\p{Script=Latin}/u;
 const URDU_PERSIAN_SCRIPT = /[پچژگکھیےہ]/u;
 const DIAG_LOG_MAX_LINES = 200;
@@ -30,20 +31,38 @@ const BILINGUAL_CHAT_SYSTEM_PROMPT = [
   'Output ONLY the final cleaned text with no preamble, quotes, or commentary.',
 ].join('\n');
 
-const SUBTITLE_CREDIT_BODY =
-  '(?:الترجمة\\s+العربية(?:\\s+\\p{L}{2,}){0,3}' +
-  '|(?:ترجمة|ترجمه|تدقيق)(?:\\s*[:\\-]\\s*|\\s+)(?!(?:هذا|هذه|ذلك|تلك|النص|الملف|الكلام|الجملة|المقال|الرسالة)(?![\\p{L}\\p{N}_]))\\p{L}{2,}(?:\\s+\\p{L}{2,}){0,2}' +
-  '|اشترك(?:وا)?\\s+في\\s+القناة' +
-  '|لا\\s+تنس(?:وا|ى)?\\s+الاشتراك' +
-  '|شكر\\u064B?ا\\u064B?\\s+للمشاهدة)';
+const COHERENCE_JUDGE_PROMPT =
+  'Two Whisper transcriptions of the SAME audio clip (one decoded as Arabic, one forced as English). Reply with ONLY `EN` if the Arabic looks like a garbled/nonsensical Whisper cross-language translation of English speech while the English is natural and coherent. Otherwise reply with ONLY `AR`.';
 
-const ARABIC_SUBTITLE_HALLUCINATION_RE = new RegExp(
-  `(?:^|[\\s،,.!؟:;()\\-–—])${SUBTITLE_CREDIT_BODY}`,
+// Unambiguous subtitle boilerplate/credits that can appear anywhere in a transcript.
+const SUBTITLE_UNAMBIGUOUS_BODY =
+  '(?:اشترك(?:وا)?\\s+في\\s+القناة' +
+  '|لا\\s+تنس(?:وا|ى)?\\s+الاشتراك' +
+  '|شكر\\u064B?ا\\u064B?\\s+للمشاهدة' +
+  '|الترجمة\\s+العربية(?:\\s+\\p{Script=Arabic}{2,}){0,3}' +
+  '|ترجمة\\s+نانسي\\s+قنقر' +
+  '|(?:ترجمة|ترجمه)\\s+(?:وتعليق|ومونتاج|وتدقيق)' +
+  '|(?:ترجمة|ترجمه|تدقيق)\\s*[:\\-]\\s*\\p{Script=Arabic}{2,}(?:\\s+\\p{Script=Arabic}{2,}){0,2})';
+
+const SUBTITLE_COLON_CREDIT_RE =
+  /^(?:ترجمة|ترجمه|تدقيق)\s*[:\-]\s*\p{Script=Arabic}{2,}(?:\s+\p{Script=Arabic}{2,}){0,2}\s*[.،,؟!…]*$/u;
+
+const SUBTITLE_UNAMBIGUOUS_RE = new RegExp(
+  `(?:^|[\\s،,.!؟:;()\\-–—])${SUBTITLE_UNAMBIGUOUS_BODY}`,
   'u'
 );
 
-const SUBTITLE_CREDIT_TAIL_RE = new RegExp(
-  `[\\s،,\\-–—]+${SUBTITLE_CREDIT_BODY}\\s*[.،,؟!…]*$`,
+const SUBTITLE_UNAMBIGUOUS_TAIL_RE = new RegExp(
+  `([\\s،,\\-–—.!؟\\n]+)(${SUBTITLE_UNAMBIGUOUS_BODY})\\s*[.،,؟!…]*$`,
+  'u'
+);
+
+// Trailing translator credit ONLY at the end after start-of-string or sentence-ending punctuation.
+const SUBTITLE_TAIL_CREDIT_BODY =
+  '(?:ترجمة|ترجمه|تدقيق)\\s+(?!ال)(?!(?:هذا|هذه|ذلك|تلك|سريعة|فورية|دقيقة|عربية|إنجليزية|مباشرة|يدوية|آلية|تلقائية)(?![\\p{L}\\p{N}_]))\\p{Script=Arabic}{2,}\\s+\\p{Script=Arabic}{2,}(?:\\s+\\p{Script=Arabic}{2,})?';
+
+const SUBTITLE_TAIL_CREDIT_RE = new RegExp(
+  `(^|[.!؟\\n]\\s*)(${SUBTITLE_TAIL_CREDIT_BODY})\\s*[.،,؟!…]*$`,
   'u'
 );
 
@@ -83,6 +102,17 @@ function hasUrduPersianScript(text) {
   return URDU_PERSIAN_SCRIPT.test(String(text || ''));
 }
 
+function countScriptWords(text) {
+  const tokens = String(text || '').trim().split(/\s+/u).filter(Boolean);
+  let arabicWords = 0;
+  let latinWords = 0;
+  for (const token of tokens) {
+    if (ARABIC_LETTER.test(token)) arabicWords += 1;
+    if (LATIN_LETTER.test(token)) latinWords += 1;
+  }
+  return { arabicWords, latinWords };
+}
+
 function isArabicLabel(langLabel) {
   const v = String(langLabel || '').trim().toLowerCase();
   return v === 'ar' || v === 'arabic';
@@ -97,7 +127,8 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function sanitizeDictHint(dict, maxLen = 280) {
+function sanitizeDictHint(dict, maxLen = 280, options = {}) {
+  const { excludeArabic = false } = options || {};
   if (!Array.isArray(dict) || dict.length === 0) return '';
   const seen = new Set();
   const terms = [];
@@ -107,6 +138,7 @@ function sanitizeDictHint(dict, maxLen = 280) {
     // Keep Unicode letters (Arabic + Latin + others), digits, spaces, and common code/brand punctuation.
     const clean = raw.replace(/[^\p{L}\p{N} ,.\-_/+:]/gu, '').trim();
     if (!clean) continue;
+    if (excludeArabic && hasArabic(clean)) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -180,13 +212,13 @@ function buildWhisperPlan(cfg = {}, dict = [], parsed = {}) {
   const dictHint = sanitizeDictHint(dict);
 
   if (lang === LANG_AR_EN) {
-    // Do NOT inject BILINGUAL_WHISPER_SEED on Pass 1: its Arabic-first opening strongly biases
-    // whisper-large-v3 toward Arabic script even on pure English speech.
+    // Do NOT inject BILINGUAL_WHISPER_SEED or Arabic-script dictionary terms on Pass 1:
+    // Arabic script in the prompt biases whisper-large-v3 toward Arabic even on pure English speech.
     return {
       model: WHISPER_MODEL_BILINGUAL,
       language: null, // Let whisper-large-v3 detect Arabic vs pure English without translating English into Arabic.
       fallbackLanguage: null, // 3rd-language retries run both en & ar + turbo in parallel in executeGroqTranscription.
-      prompt: dictHint,
+      prompt: sanitizeDictHint(dict, 280, { excludeArabic: true }),
       seedPrompt: '',
       isBilingual: true,
     };
@@ -331,19 +363,25 @@ function computeSpeechMetrics(segments) {
 function hasArabicSubtitleHallucination(text) {
   const s = String(text || '').trim();
   if (!s) return false;
-  return ARABIC_SUBTITLE_HALLUCINATION_RE.test(s);
+  return SUBTITLE_UNAMBIGUOUS_RE.test(s) || SUBTITLE_TAIL_CREDIT_RE.test(s);
 }
 
 function stripSubtitleCreditTail(text) {
   const s = String(text || '').trim();
   if (!s) return s;
-  const m = s.match(SUBTITLE_CREDIT_TAIL_RE);
+  const m = s.match(SUBTITLE_TAIL_CREDIT_RE) || s.match(SUBTITLE_UNAMBIGUOUS_TAIL_RE);
   if (!m) return s;
-  const prefix = s.slice(0, m.index).trim();
-  if (!prefix) return s;
-  const words = prefix.split(/\s+/u).filter(Boolean);
+  const sep = m[1] || '';
+  const body = m[2] || '';
+  const rawPrefix = s.slice(0, m.index).trim();
+  if (!rawPrefix) return s;
+  const punctMatch = sep.match(/[.!؟]+/u);
+  const prefix = punctMatch ? `${rawPrefix}${punctMatch[0]}` : rawPrefix;
+  const words = rawPrefix.split(/\s+/u).filter(Boolean);
+  const hasSentenceSep = /[.!؟\n]/u.test(sep);
+  const isExplicitColonCredit = hasSentenceSep && SUBTITLE_COLON_CREDIT_RE.test(body);
   // Require substantial preceding speech so we never erase legitimate utterances about translation.
-  if (words.length < 3 && prefix.length < 15) return s;
+  if (!isExplicitColonCredit && words.length < 3 && prefix.length < 15) return s;
   return prefix;
 }
 
@@ -386,6 +424,7 @@ function chooseBilingualCandidate({ arCandidate, enCandidate, turboVote } = {}) 
       winner: 'ar',
       candidate: arCandidate,
       reason: !enOk ? 'en_unavailable' : 'en_no_latin',
+      borderlineForCoherence: false,
       arMetrics,
       enMetrics,
       turboMetrics,
@@ -396,6 +435,7 @@ function chooseBilingualCandidate({ arCandidate, enCandidate, turboVote } = {}) 
       winner: 'en',
       candidate: enCandidate,
       reason: 'ar_empty_or_failed',
+      borderlineForCoherence: false,
       arMetrics,
       enMetrics,
       turboMetrics,
@@ -424,7 +464,15 @@ function chooseBilingualCandidate({ arCandidate, enCandidate, turboVote } = {}) 
 
   // Rule 1: Explicit Arabic subtitle hallucination (e.g. "ترجمة نانسي قنقر").
   if (arSubHalluc && enIsClean && (turboIsEnglish || (logprobDiff !== null && logprobDiff >= -0.05))) {
-    return { winner: 'en', candidate: enCandidate, reason: 'ar_subtitle_hallucination', arMetrics, enMetrics, turboMetrics };
+    return {
+      winner: 'en',
+      candidate: enCandidate,
+      reason: 'ar_subtitle_hallucination',
+      borderlineForCoherence: false,
+      arMetrics,
+      enMetrics,
+      turboMetrics,
+    };
   }
 
   // Rule 2: Strong acoustic win for English.
@@ -433,25 +481,68 @@ function chooseBilingualCandidate({ arCandidate, enCandidate, turboVote } = {}) 
     logprobDiff !== null &&
     ((turboOk && logprobDiff >= 0.12 && !turboIsArabic) || (!turboOk && logprobDiff >= 0.15))
   ) {
-    return { winner: 'en', candidate: enCandidate, reason: 'en_acoustic_win', arMetrics, enMetrics, turboMetrics };
+    return {
+      winner: 'en',
+      candidate: enCandidate,
+      reason: 'en_acoustic_win',
+      borderlineForCoherence: false,
+      arMetrics,
+      enMetrics,
+      turboMetrics,
+    };
   }
 
   // Rule 3: Independent zero-prompt turbo English vote + non-inferior English acoustics.
   if (enIsClean && turboIsEnglish && (logprobDiff === null || logprobDiff >= -0.08)) {
-    return { winner: 'en', candidate: enCandidate, reason: 'turbo_en_confirmed', arMetrics, enMetrics, turboMetrics };
+    return {
+      winner: 'en',
+      candidate: enCandidate,
+      reason: 'turbo_en_confirmed',
+      borderlineForCoherence: false,
+      arMetrics,
+      enMetrics,
+      turboMetrics,
+    };
   }
 
   // Rule 4: Arabic compression loop with clean English.
   if (arLoop && enIsClean && (logprobDiff === null || logprobDiff >= -0.05)) {
-    return { winner: 'en', candidate: enCandidate, reason: 'ar_compression_loop', arMetrics, enMetrics, turboMetrics };
+    return {
+      winner: 'en',
+      candidate: enCandidate,
+      reason: 'ar_compression_loop',
+      borderlineForCoherence: false,
+      arMetrics,
+      enMetrics,
+      turboMetrics,
+    };
   }
 
-  // Rule 5: Extreme acoustic win for English even if turbo disagreed.
-  if (enIsClean && logprobDiff !== null && logprobDiff >= 0.30) {
-    return { winner: 'en', candidate: enCandidate, reason: 'en_strong_acoustic_override', arMetrics, enMetrics, turboMetrics };
+  // Rule 5: Strong acoustic win for English even if shared-encoder turbo also voted Arabic.
+  if (enIsClean && logprobDiff !== null && logprobDiff >= 0.18) {
+    return {
+      winner: 'en',
+      candidate: enCandidate,
+      reason: 'en_strong_acoustic_override',
+      borderlineForCoherence: false,
+      arMetrics,
+      enMetrics,
+      turboMetrics,
+    };
   }
 
-  return { winner: 'ar', candidate: arCandidate, reason: 'keep_ar', arMetrics, enMetrics, turboMetrics };
+  const borderlineForCoherence =
+    enIsClean && logprobDiff !== null && logprobDiff >= 0.0 && logprobDiff < 0.18;
+
+  return {
+    winner: 'ar',
+    candidate: arCandidate,
+    reason: 'keep_ar',
+    borderlineForCoherence,
+    arMetrics,
+    enMetrics,
+    turboMetrics,
+  };
 }
 
 function roundMetric(v) {
@@ -480,6 +571,53 @@ async function writeDiagLog(diagLogPath, entry) {
     await fs.promises.writeFile(diagLogPath, `${lines.join('\n')}\n`, 'utf8');
   } catch {
     // Logging must never break dictation.
+  }
+}
+
+async function judgeBorderlineCoherence({
+  apiKey,
+  arText,
+  enText,
+  fetchImpl = global.fetch,
+} = {}) {
+  const ar = String(arText || '').trim();
+  const en = String(enText || '').trim();
+  if (!apiKey || !ar || !en) return null;
+
+  try {
+    const res = await fetchImpl('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: COHERENCE_JUDGE_MODEL,
+        temperature: 0,
+        reasoning_effort: 'low',
+        max_completion_tokens: 16,
+        messages: [
+          { role: 'system', content: COHERENCE_JUDGE_PROMPT },
+          { role: 'user', content: `Arabic: ${ar}\nEnglish: ${en}` },
+        ],
+      }),
+      signal: AbortSignal.timeout(4500),
+    });
+
+    if (!res || !res.ok) return null;
+    const rawBody = await res.text();
+    const json = JSON.parse(rawBody);
+    const content = json && json.choices && json.choices[0] && json.choices[0].message
+      ? json.choices[0].message.content
+      : null;
+    if (typeof content !== 'string') return null;
+    const upper = content.trim().toUpperCase();
+    if (!upper || /^EN\s*\/\s*AR$/u.test(upper)) return null;
+    if (upper === 'EN' || /^EN\b/u.test(upper)) return 'EN';
+    if (upper === 'AR' || /^AR\b/u.test(upper)) return 'AR';
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -567,9 +705,20 @@ async function executeGroqTranscription({
   const fileName = path.basename(parsed.filePath) || 'audio.wav';
   const plan = buildWhisperPlan(cfg, dict, parsed);
   const dictHint = sanitizeDictHint(dict);
+  const enDictHint = sanitizeDictHint(dict, 280, { excludeArabic: true });
 
   const shouldLog = Boolean(diagLogPath && (cfg?.lang === LANG_AR_EN || cfg?.lang === LANG_AR || plan.isBilingual));
-  const emitDiag = async ({ pass1, pass1Metrics, verifyRan, enMetrics, turboVote, turboMetrics, winner, reason }) => {
+  const emitDiag = async ({
+    pass1,
+    pass1Metrics,
+    verifyRan,
+    enMetrics,
+    turboVote,
+    turboMetrics,
+    coherenceJudge = null,
+    winner,
+    reason,
+  }) => {
     if (!shouldLog) return;
     await writeDiagLog(diagLogPath, {
       ts: new Date().toISOString(),
@@ -590,11 +739,42 @@ async function executeGroqTranscription({
         turboLang: turboVote && turboVote.ok ? turboVote.language || '' : '',
         turboHasArabic: turboVote && turboVote.ok ? hasArabic(turboVote.text) : false,
         turboLogprob: roundMetric(turboMetrics && turboMetrics.avgLogprob),
+        coherenceJudge: coherenceJudge ?? null,
       },
       winner,
       reason,
       elapsedMs: Date.now() - startMs,
     });
+  };
+
+  const maybeRunCoherenceJudge = async (decision, enCandidate) => {
+    if (!decision || !decision.borderlineForCoherence) {
+      return { decision, coherenceJudge: null };
+    }
+    const arText = decision.candidate && decision.candidate.ok ? String(decision.candidate.text || '').trim() : '';
+    const enText = enCandidate && enCandidate.ok ? String(enCandidate.text || '').trim() : '';
+    if (countWords(arText) < 3 || countWords(enText) < 3) {
+      return { decision, coherenceJudge: null };
+    }
+    const verdict = await judgeBorderlineCoherence({
+      apiKey: parsed.apiKey,
+      arText,
+      enText,
+      fetchImpl,
+    });
+    if (verdict === 'EN') {
+      return {
+        decision: {
+          ...decision,
+          winner: 'en',
+          candidate: enCandidate,
+          reason: 'coherence_judge_en',
+          borderlineForCoherence: false,
+        },
+        coherenceJudge: 'EN',
+      };
+    }
+    return { decision, coherenceJudge: verdict };
   };
 
   let result = await callGroqWhisper({
@@ -637,7 +817,6 @@ async function executeGroqTranscription({
     }
 
     const p1HasAr = hasArabic(pass1.text);
-    const p1HasLat = hasLatin(pass1.text);
     const p1IsEn = isEnglishLabel(pass1.language);
     const p1IsAr = isArabicLabel(pass1.language);
 
@@ -669,11 +848,12 @@ async function executeGroqTranscription({
 
     // Case B: Pass 1 detected a 3rd language (neither Arabic nor English).
     if (!p1IsEn && !p1IsAr) {
-      // Preserve genuine mixed Arabic+Latin speech when Whisper mislabels the recording tag,
+      // Preserve genuine multi-word mixed Arabic+Latin speech when Whisper mislabels the recording tag,
       // unless it contains Urdu/Persian-specific letters, subtitle credits, or low confidence.
+      const p1ScriptCounts = countScriptWords(pass1.text);
       if (
-        p1HasAr &&
-        p1HasLat &&
+        p1ScriptCounts.arabicWords >= 2 &&
+        p1ScriptCounts.latinWords >= 2 &&
         !hasUrduPersianScript(pass1.text) &&
         !hasArabicSubtitleHallucination(pass1.text) &&
         (pass1Metrics.avgLogprob === null || pass1Metrics.avgLogprob > -0.55)
@@ -699,7 +879,7 @@ async function executeGroqTranscription({
           fileName,
           model: WHISPER_MODEL_BILINGUAL,
           language: 'en',
-          prompt: dictHint,
+          prompt: enDictHint,
           fetchImpl,
         }),
         safeCallGroqWhisper({
@@ -737,7 +917,8 @@ async function executeGroqTranscription({
         return { stdout: fallbackText, stderr: '', code: 0 };
       }
 
-      const decision = chooseBilingualCandidate({ arCandidate, enCandidate, turboVote });
+      const baseDecision = chooseBilingualCandidate({ arCandidate, enCandidate, turboVote });
+      const { decision, coherenceJudge } = await maybeRunCoherenceJudge(baseDecision, enCandidate);
       const chosen = decision.candidate && decision.candidate.ok ? decision.candidate : pass1;
       let chosenText = String(chosen.text || '').trim();
       if (decision.winner === 'ar') {
@@ -753,8 +934,9 @@ async function executeGroqTranscription({
         enMetrics: decision.enMetrics,
         turboVote,
         turboMetrics: decision.turboMetrics,
+        coherenceJudge,
         winner: chosenText ? decision.winner : 'empty',
-        reason: `3rd_lang_${decision.reason}`,
+        reason: coherenceJudge === 'EN' ? 'coherence_judge_en' : `3rd_lang_${decision.reason}`,
       });
       return { stdout: applyUnicodeDict(chosenText, dict).trim(), stderr: '', code: 0 };
     }
@@ -768,7 +950,7 @@ async function executeGroqTranscription({
         fileName,
         model: WHISPER_MODEL_BILINGUAL,
         language: 'en',
-        prompt: dictHint,
+        prompt: enDictHint,
         fetchImpl,
       }),
       safeCallGroqWhisper({
@@ -782,7 +964,8 @@ async function executeGroqTranscription({
       }),
     ]);
 
-    const decision = chooseBilingualCandidate({ arCandidate: pass1, enCandidate, turboVote });
+    const baseDecision = chooseBilingualCandidate({ arCandidate: pass1, enCandidate, turboVote });
+    const { decision, coherenceJudge } = await maybeRunCoherenceJudge(baseDecision, enCandidate);
     const chosen = decision.candidate && decision.candidate.ok ? decision.candidate : pass1;
     let chosenText = String(chosen.text || '').trim();
     if (decision.winner === 'ar') {
@@ -798,6 +981,7 @@ async function executeGroqTranscription({
       enMetrics: decision.enMetrics,
       turboVote,
       turboMetrics: decision.turboMetrics,
+      coherenceJudge,
       winner: chosenText ? decision.winner : 'empty',
       reason: decision.reason,
     });
@@ -971,6 +1155,7 @@ module.exports = {
   hasArabic,
   hasLatin,
   hasUrduPersianScript,
+  countScriptWords,
   sanitizeDictHint,
   applyUnicodeDict,
   parseGroqTranscriptionCmd,
@@ -985,6 +1170,7 @@ module.exports = {
   isLikelySilenceHallucination,
   isLikelyPromptHallucination,
   chooseBilingualCandidate,
+  judgeBorderlineCoherence,
   executeGroqTranscription,
   extractDictatedText,
   augmentChatPayload,
