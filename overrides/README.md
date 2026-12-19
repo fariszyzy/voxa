@@ -20,7 +20,15 @@ Only **two lines** in `package.json` reference this folder:
    - **Root cause:** Upstream lacked Arabic / mixed Arabic+English language options, saved `lang="en"`, used `whisper-large-v3-turbo` (4-layer pruned decoder), stripped Arabic characters from Whisper `prompt` hints, passed hints through CP437 `cmd.exe`, used ASCII-only `\b` in dictionary replacement, and sent English-only AI cleanup prompts that translated Arabic speech into English or left phonetic transliterations in Arabic script.
    - **Fix:**
      - Injects **Arabic + English (mixed)** (`ar-en`) and **Arabic** (`ar`) into Settings → Language at runtime without touching `index.html`.
-     - Routes Groq Whisper transcription through native UTF-8 `fetch` and `FormData`. Mixed mode uses `whisper-large-v3` and includes examples that start in each language. An unexpected language label can trigger an Arabic retry when the first transcript lacks one of the scripts. Silence and prompt-echo checks still apply.
+     - Routes Groq Whisper transcription through native UTF-8 `fetch` and `FormData`.
+     - In **Arabic + English (mixed)** (`ar-en`) mode, Pass 1 calls `whisper-large-v3` with `language: null` and **only** the sanitized dictionary hint (omitting the old Arabic-first seed prompt that biased English speech toward Arabic subtitle translation).
+       - Pure English fast path: when Pass 1 detects English with no Arabic letters, Voxa returns immediately (1 request).
+       - 3rd-language misdetection (e.g., Urdu/Persian/Welsh): keeps genuine mixed Arabic+Latin text when clean and free of Urdu/Persian script (`پ چ ژ گ ک ھ ی ے ہ`), otherwise runs `en` (`large-v3`), `ar` (`large-v3`), and a prompt-free `whisper-large-v3-turbo` vote in parallel.
+       - Arabic-labeled or Arabic-script Pass 1 output (even when 1–2 Latin acronyms appear): verifies in parallel with forced `en` (`large-v3`) and a prompt-free `whisper-large-v3-turbo` vote.
+       - A deterministic 3-signal arbiter (`chooseBilingualCandidate`) compares subtitle-credit hallucinations, segment `avg_logprob`, compression loops, and the independent turbo vote so mistranslated English recovers English while real Arabic and mixed speech stay intact.
+     - Applies trailing Arabic subtitle-credit stripping (only when preceded by substantial speech), high-`no_speech_prob` silence hallucination filtering, and prompt-echo guards.
+     - Appends a compact, privacy-safe JSONL diagnostic log (trimmed to 200 lines; no API keys, file paths, or full transcripts) to `~/.voxa/bilingual-diag.log`.
+     - Explicit **Arabic** (`ar`) mode retains `ARABIC_WHISPER_SEED` plus the dictionary hint.
      - Checks the text of each sentence and guards Groq Chat cleanup against translation, transliteration and lost language switches. Dictionary entries can still replace a spelling or restore a technical term such as `فوكسا` → `Voxa`.
 
 ## Arabic and English dictation
