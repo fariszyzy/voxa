@@ -1261,7 +1261,7 @@ test('bilingual: borderline coherence judge switches only on EN, logs verdict, a
   assert.equal(enWin.lastJudgeBody.model, 'openai/gpt-oss-20b');
   assert.equal(enWin.lastJudgeBody.temperature, 0);
   assert.equal(enWin.lastJudgeBody.reasoning_effort, 'low');
-  assert.equal(enWin.lastJudgeBody.max_completion_tokens, 16);
+  assert.equal(enWin.lastJudgeBody.max_completion_tokens, 160);
   assert.equal(enWin.out.stdout, enText);
   assert.equal(enWin.entry.winner, 'en');
   assert.equal(enWin.entry.reason, 'coherence_judge_en');

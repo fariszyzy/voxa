@@ -595,7 +595,7 @@ async function judgeBorderlineCoherence({
         model: COHERENCE_JUDGE_MODEL,
         temperature: 0,
         reasoning_effort: 'low',
-        max_completion_tokens: 16,
+        max_completion_tokens: 160,
         messages: [
           { role: 'system', content: COHERENCE_JUDGE_PROMPT },
           { role: 'user', content: `Arabic: ${ar}\nEnglish: ${en}` },
