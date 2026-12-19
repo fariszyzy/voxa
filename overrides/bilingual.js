@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { ARABIC_LETTER, classifyDictation, preservesDictation } = require('./dictation-language');
 
 const LANG_AR_EN = 'ar-en';
 const LANG_AR = 'ar';
@@ -13,24 +14,20 @@ const EXTRA_LANGUAGE_OPTIONS = [
   { value: LANG_AR, label: 'Arabic' },
 ];
 
-// Natural bilingual style sample for Whisper decoder conditioning (not instructions).
+// Whisper uses examples of the desired script and spelling as decoder context.
+const ARABIC_WHISPER_SEED = 'ملاحظة: أستخدم API و GitHub و shortcut في الكود والعمل بشكل طبيعي.';
 const BILINGUAL_WHISPER_SEED =
-  'ملاحظة: أستخدم API و GitHub و shortcut في الكود والعمل بشكل طبيعي.';
-
-const ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/u;
+  `${ARABIC_WHISPER_SEED} Check the log, وبعدها restart the app.`;
 
 const BILINGUAL_CHAT_SYSTEM_PROMPT = [
   'You are a bilingual Arabic/English dictation post-processor.',
-  'HARD RULES (override all other formatting instructions):',
-  '1. NEVER translate Arabic into English. If the dictated text contains Arabic sentences or clauses, your entire output prose and any headings/labels MUST be written in Arabic.',
-  '2. NEVER translate English into Arabic. Keep every spoken English word, phrase, product name, code identifier, filename, URL, or technical term in English Latin script exactly as spoken.',
-  '3. When the dictation is primarily Arabic and contains obvious Arabic phonetic transliterations of English or technical words (for example "فوكسا/فوقسر" -> "Voxa", "تي ثري كود/تثريتك" -> "T3 Code", "جيت هاب" -> "GitHub", "كوميت" -> "commit", "شورتكت" -> "shortcut", "فايل" -> "file"), restore those words into English Latin script while keeping genuine Arabic words in Arabic. If an Arabic definite article like "الـ" precedes a borrowed English term, keep "الـ " followed by the English word.',
-  '4. If the dictated text is purely English (no Arabic), keep the output purely in English.',
-  '5. Output ONLY the final cleaned/formatted text with no preamble, quotes, or commentary.',
+  'Preserve the language and script used in each part of the dictation. NEVER translate Arabic into English or English into Arabic, and never transliterate between scripts.',
+  'Preserve any switch between scripts, even a single word or a whole sentence. Keep product names, identifiers, filenames and URLs as written.',
+  'Output ONLY the final cleaned text with no preamble, quotes, or commentary.',
 ].join('\n');
 
 function hasArabic(text) {
-  return ARABIC_CHAR_RE.test(String(text || ''));
+  return ARABIC_LETTER.test(String(text || ''));
 }
 
 function escapeRegExp(s) {
@@ -135,14 +132,14 @@ function buildWhisperPlan(cfg = {}, dict = [], parsed = {}) {
 
   if (lang === LANG_AR) {
     const prompt = dictHint
-      ? `${BILINGUAL_WHISPER_SEED} ${dictHint}`.slice(0, 380)
-      : BILINGUAL_WHISPER_SEED;
+      ? `${ARABIC_WHISPER_SEED} ${dictHint}`.slice(0, 380)
+      : ARABIC_WHISPER_SEED;
     return {
       model: WHISPER_MODEL_BILINGUAL,
       language: LANG_AR,
       fallbackLanguage: null,
       prompt,
-      seedPrompt: BILINGUAL_WHISPER_SEED,
+      seedPrompt: ARABIC_WHISPER_SEED,
       isBilingual: true,
     };
   }
@@ -192,10 +189,14 @@ function isLikelyPromptHallucination(text, promptUsed, segments) {
   }
 
   const normPrompt = normalizeForMatch(promptUsed);
-  if (normPrompt && normText.length >= 6 && normPrompt.includes(normText)) {
-    return true;
-  }
-  return false;
+  if (!normPrompt || !normPrompt.includes(normText)) return false;
+  // A real utterance can match a phrase in the example. Retrying it without
+  // context can erase a language switch. Still retry a full prompt echo.
+  const speechDetected = Array.isArray(segments) && segments.some(
+    (seg) => typeof seg.no_speech_prob === 'number' && seg.no_speech_prob < 0.5
+  );
+  if (speechDetected && normPrompt !== normText) return false;
+  return String(text).trim().split(/\s+/u).length >= 3;
 }
 
 async function callGroqWhisper({
@@ -264,23 +265,21 @@ async function executeGroqTranscription({
     return { stdout: result.rawBody, stderr: `HTTP ${result.status}`, code: 1 };
   }
 
-  // Guard 1: If Whisper misdetected a 3rd language in ar-en mode, retry locked to primary Arabic.
-  if (
-    plan.fallbackLanguage &&
-    result.language &&
-    !isArabicOrEnglishLabel(result.language)
-  ) {
-    const retryLang = await callGroqWhisper({
-      apiKey: parsed.apiKey,
-      wavBytes,
-      fileName,
-      model: plan.model,
-      language: plan.fallbackLanguage,
-      prompt: plan.prompt,
-      fetchImpl,
-    });
-    if (retryLang.ok) {
-      result = retryLang;
+  // The response language describes the recording as a whole. Keep a mixed
+  // transcript even if that single label is wrong.
+  if (plan.fallbackLanguage && result.language && !isArabicOrEnglishLabel(result.language)) {
+    const { arabic, latin } = classifyDictation(result.text);
+    if (!arabic || !latin) {
+      const retryLang = await callGroqWhisper({
+        apiKey: parsed.apiKey,
+        wavBytes,
+        fileName,
+        model: plan.model,
+        language: plan.fallbackLanguage,
+        prompt: plan.prompt,
+        fetchImpl,
+      });
+      if (retryLang.ok) result = retryLang;
     }
   }
 
@@ -312,34 +311,31 @@ function extractDictatedText(userPrompt) {
   return m ? m[1] : null;
 }
 
-function augmentChatPayload(payload, cfg = {}, dict = []) {
-  if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0) {
-    return payload;
-  }
-  const lastMsg = payload.messages[payload.messages.length - 1];
+function prepareDictationCleanup(payload, cfg, dict) {
+  if (!Array.isArray(payload?.messages)) return { payload };
+  const lastMsg = payload.messages.at(-1);
   if (!lastMsg || lastMsg.role !== 'user' || typeof lastMsg.content !== 'string') {
-    return payload;
+    return { payload };
   }
 
-  // Leave Command Mode ("Hey Voxa, ...") untouched so explicit translation commands still work.
-  if (lastMsg.content.startsWith('You are a writing assistant inside a dictation app.')) {
-    return payload;
+  // Command Mode and Custom can deliberately ask for a translation.
+  if (
+    cfg?.mode === 'custom' || cfg?.mode === 'raw' || cfg?.aiClean === false ||
+    lastMsg.content.startsWith('You are a writing assistant inside a dictation app.')
+  ) {
+    return { payload };
   }
 
   const dictated = extractDictatedText(lastMsg.content);
-  if (dictated === null) {
-    return payload;
+  if (dictated === null) return { payload };
+
+  const lang = cfg?.lang || 'auto';
+  if (lang !== LANG_AR_EN && lang !== LANG_AR && !(lang === 'auto' && hasArabic(dictated))) {
+    return { payload };
   }
 
-  const lang = (cfg && cfg.lang) || 'auto';
-  const shouldApply =
-    lang === LANG_AR_EN ||
-    lang === LANG_AR ||
-    (lang === 'auto' && hasArabic(dictated));
-
-  if (!shouldApply) {
-    return payload;
-  }
+  const classification = classifyDictation(dictated);
+  if (classification.kind === 'ambiguous') return { payload, dictated, classification };
 
   let updatedUser = lastMsg.content;
   const unicodeTerms = sanitizeDictHint(dict);
@@ -350,9 +346,14 @@ function augmentChatPayload(payload, cfg = {}, dict = []) {
     );
   }
 
-  const reinforcement =
-    'IMPORTANT: Preserve the speaker\'s primary language (keep Arabic in Arabic; NEVER translate Arabic into English or English into Arabic) and keep/restore spoken English words and technical terms in English Latin script.\nDictated text:\n"""';
-  updatedUser = updatedUser.replace(/\nDictated text:\n"""/, `\n${reinforcement}`);
+  const preservation = {
+    mixed: 'Keep every word in its original script and order. Apply punctuation, capitalization, spacing or list formatting only.',
+    arabic: 'Keep the text and any labels in Arabic script.',
+    latin: 'Keep the text and any labels in Latin script.',
+  }[classification.kind];
+  updatedUser = updatedUser.replace(/\nDictated text:\n"""/, (marker) =>
+    `\nIMPORTANT: ${preservation} Keep [[NL]] and [[NP]] as written. Never translate or transliterate.${marker}`
+  );
 
   const messages = payload.messages.slice(0, -1);
   if (!messages.some((m) => m && m.role === 'system')) {
@@ -360,7 +361,11 @@ function augmentChatPayload(payload, cfg = {}, dict = []) {
   }
   messages.push({ ...lastMsg, content: updatedUser });
 
-  return { ...payload, messages };
+  return { payload: { ...payload, messages }, dictated, classification };
+}
+
+function augmentChatPayload(payload, cfg = {}, dict = []) {
+  return prepareDictationCleanup(payload, cfg, dict).payload;
 }
 
 async function executeGroqChat({
@@ -371,33 +376,48 @@ async function executeGroqChat({
   fsImpl = fs.promises,
 }) {
   const rawJson = await fsImpl.readFile(parsed.bodyPath, 'utf8');
-  const payload = JSON.parse(rawJson);
-  const augmented = augmentChatPayload(payload, cfg, dict);
+  const { payload, dictated, classification } = prepareDictationCleanup(JSON.parse(rawJson), cfg, dict);
+  const fallback = classification && {
+    stdout: JSON.stringify({ choices: [{ message: { content: applyUnicodeDict(dictated, dict) } }] }),
+    stderr: '',
+    code: 0,
+  };
+  if (classification?.kind === 'ambiguous') return fallback;
 
-  const res = await fetchImpl('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${parsed.apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(augmented),
-    signal: AbortSignal.timeout(25000),
-  });
-
-  const bodyText = await res.text();
+  let res;
+  let bodyText;
+  try {
+    res = await fetchImpl('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${parsed.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(25000),
+    });
+    bodyText = await res.text();
+  } catch (error) {
+    if (fallback) return fallback;
+    throw error;
+  }
   if (!res.ok) {
-    return { stdout: bodyText, stderr: `HTTP ${res.status}`, code: 1 };
+    return fallback || { stdout: bodyText, stderr: `HTTP ${res.status}`, code: 1 };
   }
 
   try {
     const json = JSON.parse(bodyText);
-    const content = json && json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
-    if (typeof content === 'string' && Array.isArray(dict) && dict.length > 0) {
-      json.choices[0].message.content = applyUnicodeDict(content, dict);
+    const message = json?.choices?.[0]?.message;
+    const content = message?.content;
+    if (fallback && (typeof content !== 'string' || !preservesDictation(dictated, content, classification))) {
+      return fallback;
+    }
+    if (typeof content === 'string') {
+      message.content = applyUnicodeDict(content, dict);
     }
     return { stdout: JSON.stringify(json), stderr: '', code: 0 };
   } catch {
-    return { stdout: bodyText, stderr: '', code: 0 };
+    return fallback || { stdout: bodyText, stderr: '', code: 0 };
   }
 }
 
