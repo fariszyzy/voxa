@@ -20,8 +20,26 @@ Only **two lines** in `package.json` reference this folder:
    - **Root cause:** Upstream lacked Arabic / mixed Arabic+English language options, saved `lang="en"`, used `whisper-large-v3-turbo` (4-layer pruned decoder), stripped Arabic characters from Whisper `prompt` hints, passed hints through CP437 `cmd.exe`, used ASCII-only `\b` in dictionary replacement, and sent English-only AI cleanup prompts that translated Arabic speech into English or left phonetic transliterations in Arabic script.
    - **Fix:**
      - Injects **Arabic + English (mixed)** (`ar-en`) and **Arabic** (`ar`) into Settings → Language at runtime without touching `index.html`.
-     - Routes Groq Whisper transcription through native UTF-8 `fetch` + `FormData`, using `whisper-large-v3` with bilingual conditioning, 3rd-language misdetection fallback to `ar`, prompt-hallucination guard on silence, and Unicode-safe dictionary replacement.
-     - Augments Groq Chat dictation-cleanup requests with a strict bilingual `system` prompt that preserves Arabic primary prose while keeping/restoring spoken English words and technical terms in English Latin script (while leaving Command Mode untouched).
+     - Routes Groq Whisper transcription through native UTF-8 `fetch` and `FormData`. Mixed mode uses `whisper-large-v3` and includes examples that start in each language. An unexpected language label can trigger an Arabic retry when the first transcript lacks one of the scripts. Silence and prompt-echo checks still apply.
+     - Checks the text of each sentence and guards Groq Chat cleanup against translation, transliteration and lost language switches. Dictionary entries can still replace a spelling or restore a technical term such as `فوكسا` → `Voxa`.
+
+## Arabic and English dictation
+
+The old cleanup prompt forced Arabic prose whenever it detected an Arabic clause. Auto mode also treated any character in an Arabic Unicode block as a language signal, including `؟` and `٢`. Clean normally skips AI cleanup below seven words, with exceptions for corrections and lists. Whisper's language label describes the whole recording. The examples in this repository are transcription hints and test cases. Model training data is external to Voxa.
+
+The cleanup override checks Arabic and Latin **letters** in each sentence. Digits, punctuation and Voxa's voice-break markers contribute no language evidence. A word in the other script makes a sentence mixed, and a switch between complete sentences also makes the recording mixed. Two words in a single-script sentence support a single-script decision. A stand-alone word, text containing only digits or punctuation, or text with letters from an additional script can take the ambiguous fallback. These are script checks. Latin letters can represent languages other than English, and the Arabic script is also shared by several languages.
+
+In **Arabic + English (mixed)**, **Arabic**, and **Auto** when the transcript contains Arabic letters, standard AI cleanup can apply punctuation, capitalization, spacing and lists to mixed text. Voxa keeps the transcript if the output changes, drops or reorders its words, or if cleanup fails. Ambiguous text is kept without a cleanup request. Pure Arabic and Latin text can use normal style cleanup. Command Mode and Custom can carry out explicit translation instructions. Raw bypasses AI cleanup, and disabling AI cleanup uses local formatting.
+
+| Transcript | Result |
+|---|---|
+| `راجع التقرير مع الفريق قبل ما تحدث API اليوم` | Mixed. Cleanup keeps `API` in Latin script. |
+| `Please check the latest service logs بعدين before the meeting` | Mixed. Cleanup keeps `بعدين` in Arabic script. |
+| `راجع الملف المرفق. Send it to the team.` | Mixed. The two sentences keep their own scripts. |
+| `Please send the report by ٣٠ March، thanks.` | Latin-script text. The digits and comma do not make it mixed. |
+| `٣٠، ٤٢؟` or `GitHub` | Ambiguous in mixed mode. Voxa uses the transcript as received. |
+
+Cleanup works from the recognized text. A dictionary entry can correct a recurring misheard spelling. Missing words require a new recording.
 
 ## Updating from Upstream (`bennettc1213/voxa`)
 
@@ -36,5 +54,5 @@ Because `main.js`, `preload.js`, and `index.html` are untouched, upstream update
 
 ```bash
 node --test overrides/test.js
-node overrides/build-local.js
+node overrides/build-local.js ./voxa-test.asar
 ```
