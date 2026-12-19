@@ -22,6 +22,7 @@ if (elevState.relaunched) {
 const { app, ipcMain } = require('electron');
 
 const DATA_FILE = path.join(os.homedir(), '.voxa', 'voxa-data.json');
+const DIAG_LOG_FILE = path.join(os.homedir(), '.voxa', 'bilingual-diag.log');
 
 function readVoxaData() {
   try {
@@ -76,7 +77,12 @@ ipcMain.handle = function patchedIpcHandle(channel, listener) {
       if (txParsed) {
         try {
           const { cfg, dict } = readVoxaData();
-          return await executeGroqTranscription({ parsed: txParsed, cfg, dict });
+          return await executeGroqTranscription({
+            parsed: txParsed,
+            cfg,
+            dict,
+            diagLogPath: DIAG_LOG_FILE,
+          });
         } catch (err) {
           return { stdout: '', stderr: String(err && err.message ? err.message : err), code: 1 };
         }

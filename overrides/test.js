@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const elevate = require('./elevate');
 const bilingual = require('./bilingual');
@@ -111,57 +114,694 @@ test('bilingual: parseGroqTranscriptionCmd and parseGroqChatCmd parse upstream c
   assert.equal(ch.bodyPath, 'C:\\Users\\Admin\\.voxa\\chat.json');
 });
 
-test('bilingual: buildWhisperPlan selects whisper-large-v3 + auto + ar fallback for ar-en', () => {
-  const plan = bilingual.buildWhisperPlan({ lang: 'ar-en' }, [{ from: 'v', to: 'Voxa' }], {});
-  assert.equal(plan.model, 'whisper-large-v3');
-  assert.equal(plan.language, null);
-  assert.equal(plan.fallbackLanguage, 'ar');
-  assert.match(plan.prompt, /Voxa/);
-  assert.equal(bilingual.hasArabic(plan.prompt), true);
+test('bilingual: buildWhisperPlan uses whisper-large-v3 + auto + dict-only prompt for ar-en', () => {
+  const planWithDict = bilingual.buildWhisperPlan({ lang: 'ar-en' }, [{ from: 'v', to: 'Voxa' }], {});
+  assert.equal(planWithDict.model, 'whisper-large-v3');
+  assert.equal(planWithDict.language, null);
+  assert.equal(planWithDict.fallbackLanguage, null);
+  assert.equal(planWithDict.prompt, 'Voxa');
+  assert.equal(planWithDict.seedPrompt, '');
+  assert.equal(bilingual.hasArabic(planWithDict.prompt), false);
+
+  const planEmpty = bilingual.buildWhisperPlan({ lang: 'ar-en' }, [], {});
+  assert.equal(planEmpty.model, 'whisper-large-v3');
+  assert.equal(planEmpty.language, null);
+  assert.equal(planEmpty.prompt, '');
+  assert.equal(planEmpty.seedPrompt, '');
+
+  const planArOnly = bilingual.buildWhisperPlan({ lang: 'ar' }, [{ from: 'v', to: 'Voxa' }], {});
+  assert.equal(planArOnly.model, 'whisper-large-v3');
+  assert.equal(planArOnly.language, 'ar');
+  assert.match(planArOnly.prompt, /Voxa/);
+  assert.equal(bilingual.hasArabic(planArOnly.prompt), true);
 });
 
-test('bilingual: executeGroqTranscription retries with ar when ar-en misdetects a 3rd language', async () => {
+test('bilingual: ar-en pure English fast path makes only 1 Groq call with no seed prompt', async () => {
   const calls = [];
-  const fakeFetch = async (_url, init) => {
-    const lang = init.body.get('language');
-    const model = init.body.get('model');
-    calls.push({ model, lang });
-    if (!lang) {
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'english.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      calls.push({
+        model: init.body.get('model'),
+        lang: init.body.get('language'),
+        prompt: init.body.get('prompt'),
+      });
       return {
         ok: true,
         status: 200,
-        text: async () => JSON.stringify({ text: 'garbled', language: 'Urdu', segments: [] }),
+        text: async () =>
+          JSON.stringify({
+            text: 'Check the logs and restart the service.',
+            language: 'English',
+            segments: [{ start: 0, end: 2.1, avg_logprob: -0.14, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+          }),
       };
-    }
-    return {
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'whisper-large-v3');
+  assert.equal(calls[0].lang, null);
+  assert.equal(calls[0].prompt, null);
+  assert.equal(out.code, 0);
+  assert.equal(out.stdout, 'Check the logs and restart the service.');
+});
+
+test('bilingual: ar-en recovers English when Pass 1 misdetects English as Arabic with a Latin acronym', async () => {
+  const calls = [];
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'en-as-ar.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      const prompt = init.body.get('prompt');
+      calls.push({ model, lang, prompt });
+
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'افتح تطبيق AGI على Home.Home الآن',
+              language: 'Arabic',
+              segments: [{ start: 0, end: 2.5, avg_logprob: -0.48, no_speech_prob: 0.04, compression_ratio: 1.2 }],
+            }),
+        };
+      }
+      if (model === 'whisper-large-v3' && lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Open the AGI app on home.home now.',
+              language: 'English',
+              segments: [{ start: 0, end: 2.5, avg_logprob: -0.16, no_speech_prob: 0.02, compression_ratio: 1.05 }],
+            }),
+        };
+      }
+      if (model === 'whisper-large-v3-turbo' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Open the AGI app on home.home now.',
+              language: 'English',
+              segments: [{ start: 0, end: 2.5, avg_logprob: -0.19, no_speech_prob: 0.03, compression_ratio: 1.05 }],
+            }),
+        };
+      }
+      throw new Error(`Unexpected call: ${model} ${lang}`);
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].prompt, null);
+  assert.equal(out.code, 0);
+  assert.equal(out.stdout, 'Open the AGI app on home.home now.');
+});
+
+test('bilingual: subtitle-credit hallucination picks English on English audio and strips tail on real Arabic', async () => {
+  // Case 1: English audio mistranslated into Arabic subtitle credit -> recover English.
+  const enOut = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'sub-halluc.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'هذا اختبار بسيط. ترجمة نانسي قنقر',
+              language: 'Arabic',
+              segments: [{ start: 0, end: 2.0, avg_logprob: -0.35, no_speech_prob: 0.04, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      if (model === 'whisper-large-v3' && lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'This is a simple test.',
+              language: 'English',
+              segments: [{ start: 0, end: 2.0, avg_logprob: -0.32, no_speech_prob: 0.03, compression_ratio: 1.0 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'This is a simple test.',
+            language: 'English',
+            segments: [{ start: 0, end: 2.0, avg_logprob: -0.31, no_speech_prob: 0.03, compression_ratio: 1.0 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(enOut.stdout, 'This is a simple test.');
+
+  // Case 2: Genuine Arabic speech with trailing credit -> keeps Arabic and strips tail.
+  const arOut = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'ar-credit.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'أريد مراجعة التقرير اليوم مع الفريق. ترجمة نانسي قنقر.',
+              language: 'Arabic',
+              segments: [{ start: 0, end: 3.0, avg_logprob: -0.18, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      if (model === 'whisper-large-v3' && lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'I want to review the report today.',
+              language: 'English',
+              segments: [{ start: 0, end: 3.0, avg_logprob: -0.78, no_speech_prob: 0.04, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'أريد مراجعة التقرير اليوم مع الفريق.',
+            language: 'Arabic',
+            segments: [{ start: 0, end: 3.0, avg_logprob: -0.20, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(arOut.stdout, 'أريد مراجعة التقرير اليوم مع الفريق.');
+
+  // Short legitimate phrases are never erased.
+  assert.equal(bilingual.stripSubtitleCreditTail('اليوم عندنا ترجمة نانسي قنقر'), 'اليوم عندنا ترجمة نانسي قنقر');
+  assert.equal(bilingual.stripSubtitleCreditTail('أريد ترجمة هذا النص اليوم'), 'أريد ترجمة هذا النص اليوم');
+  assert.equal(bilingual.hasArabicSubtitleHallucination('أريد ترجمة هذا النص'), false);
+  assert.equal(bilingual.hasArabicSubtitleHallucination('شكراً للمشاهدة'), true);
+  assert.equal(bilingual.hasArabicSubtitleHallucination('اشتركوا في القناة'), true);
+});
+
+test('bilingual: real pure Arabic and real mixed Arabic+English stay intact in ar-en mode', async () => {
+  const pureAr = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'pure-ar.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'أرسل التقرير للفريق قبل نهاية اليوم',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.18, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Send the report to the team today',
+              language: 'English',
+              segments: [{ avg_logprob: -0.72, no_speech_prob: 0.04, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'أرسل التقرير للفريق قبل نهاية اليوم',
+            language: 'Arabic',
+            segments: [{ avg_logprob: -0.20, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(pureAr.stdout, 'أرسل التقرير للفريق قبل نهاية اليوم');
+
+  const mixed = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'mixed.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'افتح GitHub وبعدها أرسل التقرير',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.22, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Open GitHub and then send the report',
+              language: 'English',
+              segments: [{ avg_logprob: -0.58, no_speech_prob: 0.04, compression_ratio: 1.1 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'افتح GitHub وبعدها أرسل التقرير',
+            language: 'Arabic',
+            segments: [{ avg_logprob: -0.25, no_speech_prob: 0.03, compression_ratio: 1.1 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(mixed.stdout, 'افتح GitHub وبعدها أرسل التقرير');
+});
+
+test('bilingual: executeGroqTranscription runs en, ar, and turbo in parallel when ar-en misdetects a 3rd language', async () => {
+  // Arabic audio misdetected as Urdu -> picks ar.
+  const callsAr = [];
+  const outAr = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'fake-ar.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [{ from: 'فوقسر', to: 'Voxa' }],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      callsAr.push({ model, lang });
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ text: 'garbled', language: 'Urdu', segments: [] }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'I want to fix shortcut in Voxa',
+              language: 'English',
+              segments: [{ avg_logprob: -0.71, no_speech_prob: 0.05 }],
+            }),
+        };
+      }
+      if (lang === 'ar') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'أريد إصلاح shortcut في فوقسر',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.17, no_speech_prob: 0.05 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'أريد إصلاح shortcut في فوقسر',
+            language: 'Arabic',
+            segments: [{ avg_logprob: -0.20, no_speech_prob: 0.04 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  assert.equal(callsAr.length, 4);
+  assert.deepEqual(
+    callsAr.slice(1).map((c) => `${c.model}:${c.lang || 'auto'}`).sort(),
+    ['whisper-large-v3-turbo:auto', 'whisper-large-v3:ar', 'whisper-large-v3:en']
+  );
+  assert.equal(outAr.code, 0);
+  assert.equal(outAr.stdout, 'أريد إصلاح shortcut في Voxa');
+
+  // English audio misdetected as Welsh -> picks en!
+  const outEn = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'fake-en.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ text: 'Welsh noise', language: 'Welsh', segments: [{ avg_logprob: -0.8 }] }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Restart the Ryzen server right now.',
+              language: 'English',
+              segments: [{ avg_logprob: -0.15, no_speech_prob: 0.02 }],
+            }),
+        };
+      }
+      if (lang === 'ar') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'أعد تشغيل الخادم الآن',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.59, no_speech_prob: 0.05 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'Restart the Ryzen server right now.',
+            language: 'English',
+            segments: [{ avg_logprob: -0.19, no_speech_prob: 0.02 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(outEn.stdout, 'Restart the Ryzen server right now.');
+});
+
+test('bilingual: 3rd-language misdetection with Urdu/Persian script triggers retry even with Latin words', async () => {
+  const calls = [];
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'urdu-latin.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      calls.push(`${model}:${lang || 'auto'}`);
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'یہ API چیک کریں',
+              language: 'Urdu',
+              segments: [{ avg_logprob: -0.25, no_speech_prob: 0.03 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Check this API now.',
+              language: 'English',
+              segments: [{ avg_logprob: -0.14, no_speech_prob: 0.02 }],
+            }),
+        };
+      }
+      if (lang === 'ar') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'تحقق من هذا API',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.45, no_speech_prob: 0.03 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'Check this API now.',
+            language: 'English',
+            segments: [{ avg_logprob: -0.16, no_speech_prob: 0.02 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  assert.equal(calls.length, 4);
+  assert.equal(out.stdout, 'Check this API now.');
+});
+
+test('bilingual: verification failure degrades gracefully to Pass 1 without crashing', async () => {
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'net-err.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'مرحبا بالعالم',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.20, no_speech_prob: 0.02 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        throw new Error('connection reset');
+      }
+      return { ok: false, status: 503, text: async () => 'service unavailable' };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(out.code, 0);
+  assert.equal(out.stdout, 'مرحبا بالعالم');
+});
+
+test('bilingual: silence hallucination is dropped only at high no_speech_prob', async () => {
+  assert.equal(
+    bilingual.isLikelySilenceHallucination('Thank you for watching!', [{ no_speech_prob: 0.92 }]),
+    true
+  );
+  assert.equal(
+    bilingual.isLikelySilenceHallucination('شكراً للمشاهدة', [{ no_speech_prob: 0.80 }]),
+    true
+  );
+  assert.equal(
+    bilingual.isLikelySilenceHallucination('Thank you for watching!', [{ no_speech_prob: 0.05 }]),
+    false
+  );
+  assert.equal(bilingual.isLikelySilenceHallucination('You', [{ no_speech_prob: 0.70 }]), true);
+  assert.equal(bilingual.isLikelySilenceHallucination('You', []), false);
+
+  const silentOut = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'silent.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async () => ({
       ok: true,
       status: 200,
       text: async () =>
         JSON.stringify({
-          text: 'أريد إصلاح shortcut في فوقسر',
-          language: 'Arabic',
-          segments: [{ no_speech_prob: 0.05 }],
+          text: 'Thank you for watching!',
+          language: 'English',
+          segments: [{ no_speech_prob: 0.92 }],
         }),
-    };
-  };
-
-  const out = await bilingual.executeGroqTranscription({
-    parsed: { apiKey: 'gsk_dummy', filePath: 'fake.wav' },
-    cfg: { lang: 'ar-en' },
-    dict: [{ from: 'فوقسر', to: 'Voxa' }],
-    fetchImpl: fakeFetch,
+    }),
     fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
   });
+  assert.equal(silentOut.stdout, '');
 
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].model, 'whisper-large-v3');
-  assert.equal(calls[0].lang, null);
-  assert.equal(calls[1].lang, 'ar');
-  assert.equal(out.code, 0);
-  assert.equal(out.stdout, 'أريد إصلاح shortcut في Voxa');
+  const realOut = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'real.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          text: 'Thank you for watching!',
+          language: 'English',
+          segments: [{ no_speech_prob: 0.05 }],
+        }),
+    }),
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+  assert.equal(realOut.stdout, 'Thank you for watching!');
 });
 
-test('bilingual: executeGroqTranscription retries without prompt on prompt hallucination', async () => {
+test('bilingual: computeSpeechMetrics handles weighting, silent filtering, and allSilent', () => {
+  const weighted = bilingual.computeSpeechMetrics([
+    { start: 0, end: 1, avg_logprob: -0.6, no_speech_prob: 0.1, compression_ratio: 1.2 },
+    { start: 1, end: 4, avg_logprob: -0.2, no_speech_prob: 0.05, compression_ratio: 1.5 },
+    { start: 4, end: 6, avg_logprob: -2.0, no_speech_prob: 0.95, compression_ratio: 5.0 },
+  ]);
+  assert.equal(weighted.allSilent, false);
+  assert.ok(Math.abs(weighted.avgLogprob - -0.3) < 1e-9);
+  assert.equal(weighted.maxCompressionRatio, 1.5);
+  assert.equal(weighted.minNoSpeechProb, 0.05);
+
+  const uniform = bilingual.computeSpeechMetrics([
+    { avg_logprob: -0.2, no_speech_prob: 0.1 },
+    { avg_logprob: -0.6, no_speech_prob: 0.2 },
+  ]);
+  assert.ok(Math.abs(uniform.avgLogprob - -0.4) < 1e-9);
+
+  const silent = bilingual.computeSpeechMetrics([{ avg_logprob: -1.5, no_speech_prob: 0.91 }]);
+  assert.equal(silent.allSilent, true);
+  assert.equal(silent.avgLogprob, null);
+});
+
+test('bilingual: chooseBilingualCandidate covers acoustic, turbo, loop, and fallback rules', () => {
+  const noTurbo = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'عربي', segments: [{ avg_logprob: -0.50 }] },
+    enCandidate: { ok: true, text: 'English', segments: [{ avg_logprob: -0.34 }] },
+    turboVote: { ok: false },
+  });
+  assert.equal(noTurbo.winner, 'en');
+  assert.equal(noTurbo.reason, 'en_acoustic_win');
+
+  const noTurboWeak = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'عربي', segments: [{ avg_logprob: -0.50 }] },
+    enCandidate: { ok: true, text: 'English', segments: [{ avg_logprob: -0.37 }] },
+    turboVote: { ok: false },
+  });
+  assert.equal(noTurboWeak.winner, 'ar');
+  assert.equal(noTurboWeak.reason, 'keep_ar');
+
+  const turboConfirmed = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'عربي', segments: [{ avg_logprob: -0.25 }] },
+    enCandidate: { ok: true, text: 'English sentence', segments: [{ avg_logprob: -0.31 }] },
+    turboVote: { ok: true, language: 'English', text: 'English sentence', segments: [{ avg_logprob: -0.20 }] },
+  });
+  assert.equal(turboConfirmed.winner, 'en');
+  assert.equal(turboConfirmed.reason, 'turbo_en_confirmed');
+
+  const arLoop = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'عربي مكرر', segments: [{ avg_logprob: -0.30, compression_ratio: 2.8 }] },
+    enCandidate: { ok: true, text: 'Normal English', segments: [{ avg_logprob: -0.32, compression_ratio: 1.1 }] },
+    turboVote: { ok: true, language: 'Arabic', text: 'عربي', segments: [] },
+  });
+  assert.equal(arLoop.winner, 'en');
+  assert.equal(arLoop.reason, 'ar_compression_loop');
+
+  const strongOverride = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'عربي', segments: [{ avg_logprob: -0.60 }] },
+    enCandidate: { ok: true, text: 'Clear English', segments: [{ avg_logprob: -0.15 }] },
+    turboVote: { ok: true, language: 'Arabic', text: 'عربي', segments: [] },
+  });
+  assert.equal(strongOverride.winner, 'en');
+  assert.equal(strongOverride.reason, 'en_strong_acoustic_override');
+});
+
+test('bilingual: executeGroqTranscription writes compact privacy-safe JSONL diag log and trims to 200 lines', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'voxa-diag-test-'));
+  const diagPath = path.join(tmpDir, 'bilingual-diag.log');
+  try {
+    const seedLines = Array.from({ length: 205 }, (_, i) => JSON.stringify({ n: i }));
+    fs.writeFileSync(diagPath, `${seedLines.join('\n')}\n`, 'utf8');
+
+    const secretKey = 'gsk_super_secret_should_never_be_logged';
+    const longText = 'This is a long English dictation transcript that should be truncated cleanly inside the diagnostic preview field.';
+    await bilingual.executeGroqTranscription({
+      parsed: { apiKey: secretKey, filePath: 'C:\\private\\user\\recording.wav' },
+      cfg: { lang: 'ar-en' },
+      dict: [],
+      diagLogPath: diagPath,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: longText,
+            language: 'English',
+            segments: [{ avg_logprob: -0.12, no_speech_prob: 0.01, compression_ratio: 1.05 }],
+          }),
+      }),
+      fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+    });
+
+    const lines = fs.readFileSync(diagPath, 'utf8').trim().split(/\r?\n/);
+    assert.equal(lines.length, 200);
+    const lastRaw = lines.at(-1);
+    assert.equal(lastRaw.includes(secretKey), false);
+    assert.equal(lastRaw.includes('recording.wav'), false);
+    const entry = JSON.parse(lastRaw);
+    assert.equal(entry.langSetting, 'ar-en');
+    assert.equal(entry.winner, 'en');
+    assert.equal(entry.reason, 'pass1_en_fast_path');
+    assert.equal(entry.verify.ran, false);
+    assert.ok(entry.pass1.preview.length <= 40);
+    assert.equal(entry.pass1.avgLogprob, -0.12);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('bilingual: executeGroqTranscription retries without prompt on prompt hallucination in ar mode', async () => {
   const prompts = [];
   const fakeFetch = async (_url, init) => {
     const p = init.body.get('prompt') || '';
@@ -187,7 +827,7 @@ test('bilingual: executeGroqTranscription retries without prompt on prompt hallu
 
   const out = await bilingual.executeGroqTranscription({
     parsed: { apiKey: 'gsk_dummy', filePath: 'silent.wav' },
-    cfg: { lang: 'ar-en' },
+    cfg: { lang: 'ar' },
     dict: [],
     fetchImpl: fakeFetch,
     fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
@@ -389,14 +1029,38 @@ test('bilingual: a spoken mixed phrase from the prompt survives without an unpro
   const result = await bilingual.executeGroqTranscription({
     parsed: { apiKey: 'gsk_dummy', filePath: 'fake.wav' },
     cfg: { lang: 'ar-en' },
-    fetchImpl: async (_url, init) => ({
-      ok: true,
-      text: async () => JSON.stringify({
-        text: init.body.has('prompt') ? phrase : 'Then restart the app.',
-        language: 'English',
-        segments: [{ no_speech_prob: 0.01 }],
-      }),
-    }),
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          text: async () => JSON.stringify({
+            text: phrase,
+            language: 'English',
+            segments: [{ avg_logprob: -0.18, no_speech_prob: 0.01 }],
+          }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          text: async () => JSON.stringify({
+            text: 'Then restart the app.',
+            language: 'English',
+            segments: [{ avg_logprob: -0.45, no_speech_prob: 0.02 }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          text: phrase,
+          language: 'Arabic',
+          segments: [{ avg_logprob: -0.20, no_speech_prob: 0.01 }],
+        }),
+      };
+    },
     fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
   });
   assert.equal(result.stdout, phrase);
@@ -424,7 +1088,7 @@ test('bilingual: one spoken hint word is kept without a silence retry', async ()
     fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
   });
   assert.equal(result.stdout, 'shortcut');
-  assert.deepEqual(prompts, [bilingual.BILINGUAL_WHISPER_SEED]);
+  assert.deepEqual(prompts, [null]);
 });
 
 test('renderer-patch: builds valid JS containing ar-en option and elevation flag', () => {
@@ -433,4 +1097,388 @@ test('renderer-patch: builds valid JS containing ar-en option and elevation flag
   assert.match(script, /"elevated":true/);
   // Ensure syntactically valid JS.
   new Function(script);
+});
+
+test('bilingual: subtitle-credit checks avoid normal Arabic false positives and strip period-bounded credits', () => {
+  const legit = [
+    'أريد منك تدقيق الكود',
+    'أحتاج ترجمة سريعة للتقرير',
+    'راجع ترجمة الموقع',
+    'ترجمة Google غير دقيقة',
+    'أريد ترجمة هذا النص اليوم',
+  ];
+  for (const s of legit) {
+    assert.equal(bilingual.hasArabicSubtitleHallucination(s), false, `false positive: ${s}`);
+    assert.equal(bilingual.stripSubtitleCreditTail(s), s, `truncated: ${s}`);
+  }
+
+  assert.equal(bilingual.hasArabicSubtitleHallucination('ترجمة محمد علي'), true);
+  assert.equal(bilingual.stripSubtitleCreditTail('ترجمة محمد علي'), 'ترجمة محمد علي');
+  assert.equal(bilingual.hasArabicSubtitleHallucination('ترجمة وتدقيق'), true);
+  assert.equal(bilingual.hasArabicSubtitleHallucination('ترجمة: أحمد علي'), true);
+  assert.equal(bilingual.hasArabicSubtitleHallucination('ترجمة - أحمد علي'), true);
+
+  assert.equal(
+    bilingual.hasArabicSubtitleHallucination('وصلتني رسالة من الهاتف. ترجمة نانسي قنقر'),
+    true
+  );
+  assert.equal(
+    bilingual.stripSubtitleCreditTail('وصلتني رسالة من الهاتف. ترجمة نانسي قنقر'),
+    'وصلتني رسالة من الهاتف.'
+  );
+  assert.equal(
+    bilingual.hasArabicSubtitleHallucination('وصلتني رسالة من الهاتف.ترجمة نانسي قنقر'),
+    true
+  );
+  assert.equal(
+    bilingual.stripSubtitleCreditTail('وصلتني رسالة من الهاتف.ترجمة نانسي قنقر'),
+    'وصلتني رسالة من الهاتف.'
+  );
+  assert.equal(
+    bilingual.hasArabicSubtitleHallucination('تمت مراجعة التقرير اليوم.ترجمة محمد علي'),
+    true
+  );
+  assert.equal(
+    bilingual.stripSubtitleCreditTail('تمت مراجعة التقرير اليوم.ترجمة محمد علي'),
+    'تمت مراجعة التقرير اليوم.'
+  );
+  assert.equal(
+    bilingual.hasArabicSubtitleHallucination('راجع الملف. ترجمة: أحمد علي'),
+    true
+  );
+  assert.equal(
+    bilingual.stripSubtitleCreditTail('راجع الملف. ترجمة: أحمد علي'),
+    'راجع الملف.'
+  );
+  assert.equal(
+    bilingual.stripSubtitleCreditTail('اليوم عندنا ترجمة نانسي قنقر'),
+    'اليوم عندنا ترجمة نانسي قنقر'
+  );
+});
+
+test('bilingual: shared-encoder turboIsArabic does not block strong English acoustic wins (diff >= 0.18)', () => {
+  const override = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'لقد استخدمت الهاتف المتساوي للحاسوبات', segments: [{ avg_logprob: -0.45 }] },
+    enCandidate: { ok: true, text: 'I already use the integrated graphics', segments: [{ avg_logprob: -0.25 }] },
+    turboVote: { ok: true, language: 'Arabic', text: 'لقد استخدمت الهاتف', segments: [{ avg_logprob: -0.42 }] },
+  });
+  assert.equal(override.winner, 'en');
+  assert.equal(override.reason, 'en_strong_acoustic_override');
+  assert.equal(override.borderlineForCoherence, false);
+
+  const borderline = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'لقد استخدمت الهاتف المتساوي', segments: [{ avg_logprob: -0.36 }] },
+    enCandidate: { ok: true, text: 'I use integrated graphics', segments: [{ avg_logprob: -0.30 }] },
+    turboVote: { ok: true, language: 'Arabic', text: 'لقد استخدمت الهاتف', segments: [{ avg_logprob: -0.33 }] },
+  });
+  assert.equal(borderline.winner, 'ar');
+  assert.equal(borderline.reason, 'keep_ar');
+  assert.equal(borderline.borderlineForCoherence, true);
+
+  const realArabic = bilingual.chooseBilingualCandidate({
+    arCandidate: { ok: true, text: 'أرسل التقرير للفريق اليوم', segments: [{ avg_logprob: -0.20 }] },
+    enCandidate: { ok: true, text: 'Send report to team', segments: [{ avg_logprob: -0.25 }] },
+    turboVote: { ok: true, language: 'Arabic', text: 'أرسل التقرير للفريق اليوم', segments: [{ avg_logprob: -0.21 }] },
+  });
+  assert.equal(realArabic.winner, 'ar');
+  assert.equal(realArabic.borderlineForCoherence, false);
+});
+
+test('bilingual: borderline coherence judge switches only on EN, logs verdict, and skips real Arabic', async () => {
+  const arText = 'لقد استخدمت الهاتف المتساوي للحاسوبات الرايزن';
+  const enText = 'I already use the integrated graphics card in my CPU Ryzen 7600';
+
+  const runCase = async ({ arLogprob, enLogprob, chatHandler, arOverride = arText, enOverride = enText }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'voxa-judge-test-'));
+    const diagPath = path.join(tmpDir, 'bilingual-diag.log');
+    let judgeCalls = 0;
+    let lastJudgeBody = null;
+    try {
+      const out = await bilingual.executeGroqTranscription({
+        parsed: { apiKey: 'gsk_dummy', filePath: 'borderline.wav' },
+        cfg: { lang: 'ar-en' },
+        dict: [],
+        diagLogPath: diagPath,
+        fetchImpl: async (url, init) => {
+          if (String(url).includes('/chat/completions')) {
+            judgeCalls += 1;
+            lastJudgeBody = JSON.parse(init.body);
+            return chatHandler();
+          }
+          const model = init.body.get('model');
+          const lang = init.body.get('language');
+          if (model === 'whisper-large-v3' && !lang) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  text: arOverride,
+                  language: 'Arabic',
+                  segments: [{ avg_logprob: arLogprob, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+                }),
+            };
+          }
+          if (model === 'whisper-large-v3' && lang === 'en') {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  text: enOverride,
+                  language: 'English',
+                  segments: [{ avg_logprob: enLogprob, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+                }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                text: arOverride,
+                language: 'Arabic',
+                segments: [{ avg_logprob: arLogprob, no_speech_prob: 0.02, compression_ratio: 1.1 }],
+              }),
+          };
+        },
+        fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+      });
+      const entry = JSON.parse(fs.readFileSync(diagPath, 'utf8').trim().split(/\r?\n/).at(-1));
+      return { out, judgeCalls, lastJudgeBody, entry };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+
+  // Judge returns EN -> switches to English and records verify.coherenceJudge + reason.
+  const enWin = await runCase({
+    arLogprob: -0.36,
+    enLogprob: -0.30,
+    chatHandler: async () => mockChatReply('EN'),
+  });
+  assert.equal(enWin.judgeCalls, 1);
+  assert.equal(enWin.lastJudgeBody.model, 'openai/gpt-oss-20b');
+  assert.equal(enWin.lastJudgeBody.temperature, 0);
+  assert.equal(enWin.lastJudgeBody.reasoning_effort, 'low');
+  assert.equal(enWin.lastJudgeBody.max_completion_tokens, 160);
+  assert.equal(enWin.out.stdout, enText);
+  assert.equal(enWin.entry.winner, 'en');
+  assert.equal(enWin.entry.reason, 'coherence_judge_en');
+  assert.equal(enWin.entry.verify.coherenceJudge, 'EN');
+
+  // Judge returns AR -> keeps Arabic.
+  const arKeep = await runCase({
+    arLogprob: -0.36,
+    enLogprob: -0.30,
+    chatHandler: async () => mockChatReply('AR'),
+  });
+  assert.equal(arKeep.judgeCalls, 1);
+  assert.equal(arKeep.out.stdout, arText);
+  assert.equal(arKeep.entry.winner, 'ar');
+  assert.equal(arKeep.entry.verify.coherenceJudge, 'AR');
+
+  // Judge fails / errors / returns unclear text -> safely keeps Arabic with null verdict.
+  for (const chatHandler of [
+    async () => { throw new Error('timeout'); },
+    async () => ({ ok: false, status: 500, text: async () => 'err' }),
+    async () => mockChatReply('ENGLISH'),
+    async () => mockChatReply('EN/AR'),
+  ]) {
+    const fail = await runCase({ arLogprob: -0.36, enLogprob: -0.30, chatHandler });
+    assert.equal(fail.judgeCalls, 1);
+    assert.equal(fail.out.stdout, arText);
+    assert.equal(fail.entry.verify.coherenceJudge, null);
+  }
+
+  // Real Arabic (logprobDiff < 0) -> NEVER calls judge.
+  const realAr = await runCase({
+    arLogprob: -0.20,
+    enLogprob: -0.25,
+    chatHandler: async () => mockChatReply('EN'),
+  });
+  assert.equal(realAr.judgeCalls, 0);
+  assert.equal(realAr.out.stdout, arText);
+  assert.equal(realAr.entry.verify.coherenceJudge, null);
+
+  // Short texts (< 3 words) -> NEVER calls judge.
+  const tooShort = await runCase({
+    arLogprob: -0.36,
+    enLogprob: -0.30,
+    arOverride: 'مرحبا بك',
+    enOverride: 'Hello there',
+    chatHandler: async () => mockChatReply('EN'),
+  });
+  assert.equal(tooShort.judgeCalls, 0);
+  assert.equal(tooShort.entry.verify.coherenceJudge, null);
+});
+
+test('bilingual: Case B does not short-circuit when Arabic text has only 1 Latin acronym', async () => {
+  assert.deepEqual(bilingual.countScriptWords('لم تجد أيضاً زر التفجير تحديث لـ AGI'), {
+    arabicWords: 7,
+    latinWords: 1,
+  });
+  assert.deepEqual(bilingual.countScriptWords('Check the logs وبعدها افتح فوكسا'), {
+    arabicWords: 3,
+    latinWords: 3,
+  });
+
+  const calls = [];
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'third-lang-agi.wav' },
+    cfg: { lang: 'ar-en' },
+    dict: [],
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      calls.push(`${model}:${lang || 'auto'}`);
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'لم تجد أيضاً زر التفجير تحديث لـ AGI',
+              language: 'Urdu',
+              segments: [{ avg_logprob: -0.30, no_speech_prob: 0.03 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'It did not find the trigger button update for AGI.',
+              language: 'English',
+              segments: [{ avg_logprob: -0.14, no_speech_prob: 0.02 }],
+            }),
+        };
+      }
+      if (lang === 'ar') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'لم تجد أيضاً زر التفجير تحديث لـ AGI',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.45, no_speech_prob: 0.03 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'It did not find the trigger button update for AGI.',
+            language: 'English',
+            segments: [{ avg_logprob: -0.16, no_speech_prob: 0.02 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  assert.equal(calls.length, 4);
+  assert.deepEqual(
+    calls.slice(1).sort(),
+    ['whisper-large-v3-turbo:auto', 'whisper-large-v3:ar', 'whisper-large-v3:en']
+  );
+  assert.equal(out.stdout, 'It did not find the trigger button update for AGI.');
+});
+
+test('bilingual: ar-en Pass 1 strips Arabic dict terms from prompt while keeping full Unicode dict replacement and ar mode hints', async () => {
+  const dict = [
+    { from: 'فوكسا', to: 'Voxa' },
+    { from: 'تي ثري', to: 'T3 Code' },
+    { from: 'جيت هب', to: 'GitHub' },
+    { from: 'ملاحظه', to: 'ملاحظة' },
+    { from: 'تقرير', to: 'تقرير المهمة' },
+  ];
+
+  assert.equal(bilingual.sanitizeDictHint(dict, 280, { excludeArabic: true }), 'Voxa, T3 Code, GitHub');
+  assert.equal(
+    bilingual.sanitizeDictHint(dict),
+    'Voxa, T3 Code, GitHub, ملاحظة, تقرير المهمة'
+  );
+
+  const arEnPlan = bilingual.buildWhisperPlan({ lang: 'ar-en' }, dict, {});
+  assert.equal(arEnPlan.prompt, 'Voxa, T3 Code, GitHub');
+  assert.equal(bilingual.hasArabic(arEnPlan.prompt), false);
+
+  const arPlan = bilingual.buildWhisperPlan({ lang: 'ar' }, dict, {});
+  assert.match(arPlan.prompt, /ملاحظة/);
+  assert.match(arPlan.prompt, /تقرير المهمة/);
+
+  const calls = [];
+  const out = await bilingual.executeGroqTranscription({
+    parsed: { apiKey: 'gsk_dummy', filePath: 'dict-filter.wav' },
+    cfg: { lang: 'ar-en' },
+    dict,
+    fetchImpl: async (_url, init) => {
+      const model = init.body.get('model');
+      const lang = init.body.get('language');
+      const prompt = init.body.get('prompt');
+      calls.push({ model, lang, prompt });
+      if (model === 'whisper-large-v3' && !lang) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'افتح فوكسا واكتب ملاحظه جديدة',
+              language: 'Urdu',
+              segments: [{ avg_logprob: -0.60, no_speech_prob: 0.03 }],
+            }),
+        };
+      }
+      if (lang === 'ar') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'افتح فوكسا واكتب ملاحظه جديدة',
+              language: 'Arabic',
+              segments: [{ avg_logprob: -0.18, no_speech_prob: 0.02 }],
+            }),
+        };
+      }
+      if (lang === 'en') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              text: 'Open Voxa and write a note',
+              language: 'English',
+              segments: [{ avg_logprob: -0.68, no_speech_prob: 0.04 }],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            text: 'افتح فوكسا واكتب ملاحظه جديدة',
+            language: 'Arabic',
+            segments: [{ avg_logprob: -0.20, no_speech_prob: 0.02 }],
+          }),
+      };
+    },
+    fsImpl: { readFile: async () => Buffer.from('RIFF0000WAVE') },
+  });
+
+  // Pass 1 and forced-en omit Arabic dict terms; Case B forced-ar retains full Unicode dictHint.
+  assert.equal(calls[0].prompt, 'Voxa, T3 Code, GitHub');
+  const arCall = calls.find((c) => c.lang === 'ar');
+  const enCall = calls.find((c) => c.lang === 'en');
+  assert.equal(enCall.prompt, 'Voxa, T3 Code, GitHub');
+  assert.equal(arCall.prompt, 'Voxa, T3 Code, GitHub, ملاحظة, تقرير المهمة');
+  // Final text still applies full Unicode dictionary replacement (both Latin and Arabic entries).
+  assert.equal(out.stdout, 'افتح Voxa واكتب ملاحظة جديدة');
 });
